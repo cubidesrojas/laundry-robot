@@ -1,0 +1,9 @@
+laundry_robot_data/videos/
+laundry_robot_data/images/
+laundry_robot_data/augmented_images/
+laundry_robot_data/models/
+
+__pycache__/
+*.pyc
+.venv/
+venv/
