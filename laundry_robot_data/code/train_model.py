@@ -122,6 +122,11 @@ def main():
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--val-split", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--resume", type=Path, default=None,
+        help="Path to a saved checkpoint (.pt) to continue training from, "
+             "instead of starting from ImageNet weights only",
+    )
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -133,6 +138,9 @@ def main():
     print(f"Training images: {len(train_loader.dataset)} | Validation images: {len(val_loader.dataset)}")
 
     model = build_model().to(device)
+    if args.resume:
+        model.load_state_dict(torch.load(args.resume, map_location=device))
+        print(f"Resumed weights from {args.resume}")
     criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight.to(device))
 
     print("\n=== Phase 1: training classifier head (base frozen) ===")
