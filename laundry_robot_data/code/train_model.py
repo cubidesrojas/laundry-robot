@@ -4,6 +4,7 @@ MobileNetV2 (PyTorch / torchvision).
 
 Usage:
     python train_model.py --epochs 15
+    python train_model.py --k-folds 5   # cross-validate, then train final model on all data
 
 Expects:
     images/bedroom/*.jpg
@@ -11,11 +12,13 @@ Expects:
 """
 
 import argparse
+import random
+import statistics
 from pathlib import Path
 
 import torch
 from torch import nn, optim
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, Subset, random_split
 from torchvision import datasets, models, transforms
 
 CLASS_NAMES = ["bedroom", "laundry_room"]  # ImageFolder sorts alphabetically, this matches
@@ -28,12 +31,17 @@ IMAGENET_STD = [0.229, 0.224, 0.225]
 
 def build_transforms():
     train_tf = transforms.Compose([
-        transforms.Resize((IMG_SIZE, IMG_SIZE)),
+        # random zoom/crop - simulates the camera seeing the room from different
+        # distances/framings (helps with the angle-sensitivity we saw live-testing)
+        transforms.RandomResizedCrop(IMG_SIZE, scale=(0.7, 1.0)),
         transforms.RandomHorizontalFlip(),
         transforms.RandomRotation(20),
         transforms.ColorJitter(brightness=0.3),
         transforms.ToTensor(),
         transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+        # randomly blacks out a patch - simulates a person/object partially
+        # blocking the camera's view of the room
+        transforms.RandomErasing(p=0.3, scale=(0.02, 0.15)),
     ])
     val_tf = transforms.Compose([
         transforms.Resize((IMG_SIZE, IMG_SIZE)),
@@ -114,6 +122,101 @@ def run_epoch(model, loader, criterion, optimizer, device, train: bool):
     return total_loss / total, correct / total
 
 
+def train_on_loaders(train_loader, val_loader, pos_weight, device, epochs, fine_tune_epochs,
+                      resume_from=None, log_prefix=""):
+    """Runs the two-phase (frozen head, then fine-tune) training loop.
+    val_loader may be None - if so, no validation metrics are printed/returned."""
+    model = build_model().to(device)
+    if resume_from:
+        model.load_state_dict(torch.load(resume_from, map_location=device))
+        print(f"Resumed weights from {resume_from}")
+
+    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight.to(device))
+    last_val_acc = None
+
+    optimizer = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=1e-4)
+    for epoch in range(1, epochs + 1):
+        train_loss, train_acc = run_epoch(model, train_loader, criterion, optimizer, device, train=True)
+        msg = f"{log_prefix}Epoch {epoch}/{epochs} - loss: {train_loss:.4f} acc: {train_acc:.2%}"
+        if val_loader is not None:
+            val_loss, last_val_acc = run_epoch(model, val_loader, criterion, optimizer, device, train=False)
+            msg += f" - val_loss: {val_loss:.4f} val_acc: {last_val_acc:.2%}"
+        print(msg)
+
+    if fine_tune_epochs > 0:
+        for param in model.features[-4:].parameters():
+            param.requires_grad = True
+        optimizer = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=1e-5)
+        for epoch in range(1, fine_tune_epochs + 1):
+            train_loss, train_acc = run_epoch(model, train_loader, criterion, optimizer, device, train=True)
+            msg = f"{log_prefix}Fine-tune epoch {epoch}/{fine_tune_epochs} - loss: {train_loss:.4f} acc: {train_acc:.2%}"
+            if val_loader is not None:
+                val_loss, last_val_acc = run_epoch(model, val_loader, criterion, optimizer, device, train=False)
+                msg += f" - val_loss: {val_loss:.4f} val_acc: {last_val_acc:.2%}"
+            print(msg)
+
+    return model, last_val_acc
+
+
+def stratified_kfold_indices(labels, k, seed):
+    """Splits sample indices into k folds, keeping each class's proportion
+    roughly equal in every fold (so no fold ends up laundry-heavy by luck)."""
+    rng = random.Random(seed)
+    class_to_indices = {}
+    for idx, label in enumerate(labels):
+        class_to_indices.setdefault(label, []).append(idx)
+    for indices in class_to_indices.values():
+        rng.shuffle(indices)
+
+    folds = [[] for _ in range(k)]
+    for indices in class_to_indices.values():
+        for i, idx in enumerate(indices):
+            folds[i % k].append(idx)
+    return folds
+
+
+def run_kfold_cv(data_dir, k, batch_size, epochs, fine_tune_epochs, seed, device):
+    images_dir = data_dir / "images"
+    train_tf, val_tf = build_transforms()
+    train_ds = datasets.ImageFolder(images_dir, transform=train_tf)
+    val_ds = datasets.ImageFolder(images_dir, transform=val_tf)
+    labels = [s[1] for s in train_ds.samples]
+    print(f"Total images: {len(labels)} (bedroom: {labels.count(0)}, laundry_room: {labels.count(1)})")
+
+    folds = stratified_kfold_indices(labels, k, seed)
+    fold_accs = []
+
+    for fold in range(k):
+        val_idx = folds[fold]
+        train_idx = [i for f in range(k) if f != fold for i in folds[f]]
+
+        train_loader = DataLoader(Subset(train_ds, train_idx), batch_size=batch_size, shuffle=True)
+        val_loader = DataLoader(Subset(val_ds, val_idx), batch_size=batch_size, shuffle=False)
+
+        fold_labels = [labels[i] for i in train_idx]
+        pos_weight = torch.tensor([fold_labels.count(0) / fold_labels.count(1)])
+
+        print(f"\n--- Fold {fold + 1}/{k} "
+              f"(train: {len(train_idx)} images, val: {len(val_idx)} images) ---")
+        _, val_acc = train_on_loaders(
+            train_loader, val_loader, pos_weight, device, epochs, fine_tune_epochs,
+            log_prefix=f"[fold {fold + 1}] ",
+        )
+        fold_accs.append(val_acc)
+
+    mean_acc = statistics.mean(fold_accs)
+    std_acc = statistics.pstdev(fold_accs) if len(fold_accs) > 1 else 0.0
+    print(f"\n=== Cross-validation result: {mean_acc:.2%} average val accuracy "
+          f"(+/- {std_acc:.2%} across {k} folds) ===")
+
+    print("\nTraining final model on ALL data (no held-out set) for actual deployment...")
+    all_idx = list(range(len(labels)))
+    full_train_loader = DataLoader(Subset(train_ds, all_idx), batch_size=batch_size, shuffle=True)
+    pos_weight = torch.tensor([labels.count(0) / labels.count(1)])
+    model, _ = train_on_loaders(full_train_loader, None, pos_weight, device, epochs, fine_tune_epochs)
+    return model
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train room classifier (PyTorch).")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
@@ -127,40 +230,30 @@ def main():
         help="Path to a saved checkpoint (.pt) to continue training from, "
              "instead of starting from ImageNet weights only",
     )
+    parser.add_argument(
+        "--k-folds", type=int, default=1,
+        help="If >1, run k-fold cross-validation to get a reliable accuracy estimate, "
+             "then train the final model on all the data for deployment.",
+    )
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    train_loader, val_loader, pos_weight = build_dataloaders(
-        args.data_dir, args.batch_size, args.val_split, args.seed
-    )
-    print(f"Training images: {len(train_loader.dataset)} | Validation images: {len(val_loader.dataset)}")
-
-    model = build_model().to(device)
-    if args.resume:
-        model.load_state_dict(torch.load(args.resume, map_location=device))
-        print(f"Resumed weights from {args.resume}")
-    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight.to(device))
-
-    print("\n=== Phase 1: training classifier head (base frozen) ===")
-    optimizer = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=1e-4)
-    for epoch in range(1, args.epochs + 1):
-        train_loss, train_acc = run_epoch(model, train_loader, criterion, optimizer, device, train=True)
-        val_loss, val_acc = run_epoch(model, val_loader, criterion, optimizer, device, train=False)
-        print(f"Epoch {epoch}/{args.epochs} - loss: {train_loss:.4f} acc: {train_acc:.2%} "
-              f"- val_loss: {val_loss:.4f} val_acc: {val_acc:.2%}")
-
-    if args.fine_tune_epochs > 0:
-        print("\n=== Phase 2: fine-tuning last layers of MobileNetV2 ===")
-        for param in model.features[-4:].parameters():
-            param.requires_grad = True
-        optimizer = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=1e-5)
-        for epoch in range(1, args.fine_tune_epochs + 1):
-            train_loss, train_acc = run_epoch(model, train_loader, criterion, optimizer, device, train=True)
-            val_loss, val_acc = run_epoch(model, val_loader, criterion, optimizer, device, train=False)
-            print(f"Fine-tune epoch {epoch}/{args.fine_tune_epochs} - loss: {train_loss:.4f} acc: {train_acc:.2%} "
-                  f"- val_loss: {val_loss:.4f} val_acc: {val_acc:.2%}")
+    if args.k_folds > 1:
+        model = run_kfold_cv(
+            args.data_dir, args.k_folds, args.batch_size,
+            args.epochs, args.fine_tune_epochs, args.seed, device,
+        )
+    else:
+        train_loader, val_loader, pos_weight = build_dataloaders(
+            args.data_dir, args.batch_size, args.val_split, args.seed
+        )
+        print(f"Training images: {len(train_loader.dataset)} | Validation images: {len(val_loader.dataset)}")
+        model, _ = train_on_loaders(
+            train_loader, val_loader, pos_weight, device,
+            args.epochs, args.fine_tune_epochs, resume_from=args.resume,
+        )
 
     out_path = args.data_dir / "models" / "trained_model.pt"
     out_path.parent.mkdir(parents=True, exist_ok=True)

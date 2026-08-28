@@ -58,10 +58,25 @@ def main():
         if not ok:
             break
 
+        # Shrink very large phone-camera frames down to a manageable, consistent
+        # display size so the overlay text below is never tiny/off-screen.
+        display_width = 800
+        scale = display_width / frame.shape[1]
+        frame = cv2.resize(frame, (display_width, int(frame.shape[0] * scale)))
+
         label, confidence = predict(model, frame, val_tf, device)
+        text = f"{label.upper()} ({confidence:.0%})"
+        color = (0, 220, 0) if label == "bedroom" else (0, 165, 255)
+
+        font, font_scale, thickness = cv2.FONT_HERSHEY_SIMPLEX, 1.2, 3
+        (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
+
+        # solid banner across the top so the text is always readable regardless
+        # of what's behind it in the camera feed
+        cv2.rectangle(frame, (0, 0), (frame.shape[1], text_h + baseline + 30), (0, 0, 0), -1)
         cv2.putText(
-            frame, f"{label} ({confidence:.0%})", (20, 40),
-            cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2,
+            frame, text, (15, text_h + 15),
+            font, font_scale, color, thickness,
         )
         cv2.imshow("Laundry Robot - Live Test", frame)
 

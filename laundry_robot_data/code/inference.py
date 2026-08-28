@@ -65,7 +65,10 @@ def run_on_image(model, image_path: Path, device):
 
 
 def run_on_webcam(model, device):
-    cap = cv2.VideoCapture(0)
+    # CAP_DSHOW forces Windows' DirectShow backend, which gives correct BGR
+    # color ordering on most laptop webcams (the default backend sometimes
+    # returns channels swapped, showing a blue/orange tint).
+    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
     if not cap.isOpened():
         raise SystemExit("Could not open webcam.")
 
@@ -76,8 +79,13 @@ def run_on_webcam(model, device):
             break
 
         label, confidence = predict_frame(model, frame, device)
-        text = f"{label} ({confidence:.1%})"
-        cv2.putText(frame, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+        text = f"{label.upper()} ({confidence:.1%})"
+        color = (0, 220, 0) if label == "bedroom" else (0, 165, 255)
+
+        font, font_scale, thickness = cv2.FONT_HERSHEY_SIMPLEX, 1.2, 3
+        (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
+        cv2.rectangle(frame, (0, 0), (frame.shape[1], text_h + baseline + 30), (0, 0, 0), -1)
+        cv2.putText(frame, text, (15, text_h + 15), font, font_scale, color, thickness)
         cv2.imshow("Room Classifier", frame)
 
         if cv2.waitKey(1) & 0xFF == ord("q"):
